@@ -1,0 +1,389 @@
+# /// script
+# dependencies = [
+#   "beautifulsoup4",
+#   "requests",
+#   "click",
+#   "loguru",
+# ]
+# ///
+
+"""Website Link Checker Script.
+
+This script crawls a website starting from a given URL and checks all internal
+links for broken links (404s, 500s, etc.). It respects the same-domain constraint
+to avoid crawling external sites and implements rate limiting to be respectful
+to the target server.
+
+This script was created with assistance from aider.chat (https://github.com/Aider-AI/aider/).
+"""
+
+import re
+import sys
+import time
+from typing import Dict, List, Optional, Set
+from urllib.parse import urljoin, urlparse
+
+import click
+import requests
+from bs4 import BeautifulSoup
+from loguru import logger
+
+# Configure loguru to provide both console and file logging
+# Remove default handler to configure our own
+logger.remove()
+# Console logging at INFO level for user feedback
+logger.add(sink=sys.stderr, level="INFO", format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | <level>{message}</level>")
+# File logging with rotation to maintain a history without unbounded growth
+logger.add(sink="website_link_checker.log", rotation="10 MB", level="DEBUG", format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}")
+
+
+class WebsiteLinkChecker:
+    """A web crawler that checks for broken links on a website.
+    
+    This class implements a breadth-first search crawler that starts from a given
+    URL and follows all internal links (same domain only). It tracks HTTP status
+    codes for each URL visited and provides a summary at the end.
+    
+    Attributes
+    ----------
+    start_url : str
+        The initial URL to begin crawling from.
+    start_domain : str
+        The domain extracted from start_url; used to limit crawling to same domain.
+    ignore_patterns : List[re.Pattern]
+        Compiled regex patterns for URLs to ignore during crawling.
+    visited_urls : Set[str]
+        Set of URLs that have already been visited to avoid cycles.
+    to_visit : List[str]
+        Queue of URLs waiting to be crawled (FIFO order).
+    last_request_time : Dict[str, float]
+        Maps domain names to timestamps of last request for rate limiting.
+    results : Dict[str, int]
+        Maps URLs to their HTTP status codes for final reporting.
+    """
+
+    def __init__(self, start_url: str, ignore_regexes: List[str]) -> None:
+        """Initialize the link checker.
+        
+        Parameters
+        ----------
+        start_url : str
+            The URL to start crawling from.
+        ignore_regexes : List[str]
+            List of regex pattern strings for URLs to ignore.
+        """
+        self.start_url: str = start_url
+        self.start_domain: str = self._extract_domain(url=start_url)
+        # Compile regex patterns once at initialization for performance
+        self.ignore_patterns: List[re.Pattern] = [re.compile(pattern) for pattern in ignore_regexes]
+        self.visited_urls: Set[str] = set()
+        self.to_visit: List[str] = [start_url]
+        # Rate limiting dictionary tracks last request time per domain
+        # This allows crawling multiple domains in parallel while respecting per-domain limits
+        self.last_request_time: Dict[str, float] = {}
+        self.results: Dict[str, int] = {}
+        
+        logger.info(f"Initialized link checker for domain: {self.start_domain}")
+        if ignore_regexes:
+            logger.info(f"Ignoring URLs matching patterns: {ignore_regexes}")
+
+    def _extract_domain(self, url: str) -> str:
+        """Extract the domain from a URL.
+        
+        This uses urlparse to extract the network location (netloc) which includes
+        the domain and port, providing consistent domain comparison.
+        
+        Parameters
+        ----------
+        url : str
+            The URL to extract the domain from.
+            
+        Returns
+        -------
+        str
+            The domain (netloc) portion of the URL.
+        """
+        parsed = urlparse(url=url)
+        return parsed.netloc
+
+    def _should_ignore(self, url: str) -> bool:
+        """Check if a URL should be ignored based on regex patterns.
+        
+        Parameters
+        ----------
+        url : str
+            The URL to check against ignore patterns.
+            
+        Returns
+        -------
+        bool
+            True if the URL matches any ignore pattern, False otherwise.
+        """
+        for pattern in self.ignore_patterns:
+            if pattern.search(string=url):
+                logger.debug(f"Ignoring URL due to pattern match: {url}")
+                return True
+        return False
+
+    def _is_same_domain(self, url: str) -> bool:
+        """Check if a URL belongs to the same domain as the start URL.
+        
+        This ensures the crawler stays within the target website and doesn't
+        follow external links which could lead to unbounded crawling.
+        
+        Parameters
+        ----------
+        url : str
+            The URL to check.
+            
+        Returns
+        -------
+        bool
+            True if the URL's domain matches the start domain, False otherwise.
+        """
+        domain = self._extract_domain(url=url)
+        return domain == self.start_domain
+
+    def _normalize_url(self, url: str) -> Optional[str]:
+        """Normalize a URL by removing fragments and validating scheme.
+        
+        Fragments (#section) point to the same page content, so we remove them
+        to avoid treating them as separate URLs. We also validate that the URL
+        uses http or https schemes.
+        
+        Parameters
+        ----------
+        url : str
+            The URL to normalize.
+            
+        Returns
+        -------
+        Optional[str]
+            The normalized URL, or None if the URL is invalid or uses an unsupported scheme.
+        """
+        parsed = urlparse(url=url)
+        
+        # Only handle HTTP/HTTPS URLs; ignore mailto:, javascript:, etc.
+        if parsed.scheme not in ('http', 'https'):
+            return None
+        
+        # Remove fragment to treat #section links as the same URL
+        # This prevents checking the same page multiple times
+        normalized = parsed._replace(fragment='').geturl()
+        return normalized
+
+    def _wait_for_rate_limit(self, domain: str) -> None:
+        """Implement rate limiting by waiting between requests to the same domain.
+        
+        This enforces a minimum 1-second delay between requests to the same domain
+        to be respectful to the server and avoid overwhelming it with requests.
+        
+        Parameters
+        ----------
+        domain : str
+            The domain to check rate limiting for.
+        """
+        if domain in self.last_request_time:
+            elapsed = time.time() - self.last_request_time[domain]
+            # Enforce minimum 1-second delay between requests to same domain
+            if elapsed < 1.0:
+                sleep_time = 1.0 - elapsed
+                logger.debug(f"Rate limiting: sleeping for {sleep_time:.2f}s before requesting {domain}")
+                time.sleep(sleep_time)
+        
+        # Update last request time for this domain
+        self.last_request_time[domain] = time.time()
+
+    def _fetch_url(self, url: str) -> Optional[int]:
+        """Fetch a URL and return its HTTP status code.
+        
+        This method handles the actual HTTP request with proper error handling,
+        timeout, and rate limiting. It returns None if the request fails.
+        
+        Parameters
+        ----------
+        url : str
+            The URL to fetch.
+            
+        Returns
+        -------
+        Optional[int]
+            The HTTP status code if successful, None if the request failed.
+        """
+        domain = self._extract_domain(url=url)
+        self._wait_for_rate_limit(domain=domain)
+        
+        try:
+            # Set timeout to avoid hanging on slow/unresponsive servers
+            response = requests.get(url=url, timeout=10)
+            status_code = response.status_code
+            
+            if status_code == 200:
+                logger.info(f"✓ [{status_code}] {url}")
+                return status_code
+            else:
+                logger.warning(f"✗ [{status_code}] {url}")
+                return status_code
+                
+        except requests.exceptions.ConnectionError as e:
+            logger.error(f"✗ [Connection Error] {url}: {e}")
+            return None
+        except requests.exceptions.Timeout as e:
+            logger.error(f"✗ [Timeout] {url}: {e}")
+            return None
+        except requests.exceptions.RequestException as e:
+            logger.error(f"✗ [Request Error] {url}: {e}")
+            return None
+
+    def _extract_links(self, url: str, html: str) -> List[str]:
+        """Extract all links from HTML content.
+        
+        This parses the HTML and finds all anchor tags, then converts relative
+        URLs to absolute URLs using the current page's URL as the base.
+        
+        Parameters
+        ----------
+        url : str
+            The URL of the page (used as base for relative URLs).
+        html : str
+            The HTML content to parse.
+            
+        Returns
+        -------
+        List[str]
+            List of absolute URLs found in the HTML.
+        """
+        soup = BeautifulSoup(markup=html, features='html.parser')
+        links = []
+        
+        # Find all anchor tags with href attributes
+        for link_tag in soup.find_all(name='a', href=True):
+            href = link_tag['href']
+            # Convert relative URLs to absolute using urljoin
+            # This handles cases like href="/about", href="contact.html", etc.
+            absolute_url = urljoin(base=url, url=href)
+            links.append(absolute_url)
+        
+        logger.debug(f"Extracted {len(links)} links from {url}")
+        return links
+
+    def run(self) -> None:
+        """Run the link checker crawl.
+        
+        This is the main crawling loop that processes URLs from the queue until
+        it's empty. It implements breadth-first search by appending newly discovered
+        links to the end of the to_visit list.
+        """
+        logger.info(f"Starting crawl from {self.start_url}")
+        
+        while self.to_visit:
+            # Pop from the front to implement breadth-first traversal
+            url = self.to_visit.pop(0)
+            
+            # Skip if already visited to avoid cycles
+            if url in self.visited_urls:
+                continue
+            
+            # Skip if URL should be ignored based on patterns
+            if self._should_ignore(url=url):
+                continue
+            
+            # Skip if URL is not on the same domain to limit crawl scope
+            if not self._is_same_domain(url=url):
+                logger.debug(f"Skipping external URL: {url}")
+                continue
+            
+            # Normalize URL to remove fragments and validate scheme
+            normalized_url = self._normalize_url(url=url)
+            if not normalized_url:
+                logger.debug(f"Skipping invalid URL: {url}")
+                continue
+            
+            # Check if normalized URL was already visited
+            if normalized_url in self.visited_urls:
+                continue
+            
+            # Mark as visited before fetching to handle concurrent/parallel scenarios
+            self.visited_urls.add(normalized_url)
+            
+            # Fetch the URL and record its status code
+            status_code = self._fetch_url(url=normalized_url)
+            if status_code is not None:
+                self.results[normalized_url] = status_code
+                
+                # Only extract links from successful responses
+                # This avoids trying to parse error pages which may not have valid HTML
+                if status_code == 200:
+                    try:
+                        response = requests.get(url=normalized_url, timeout=10)
+                        links = self._extract_links(url=normalized_url, html=response.text)
+                        
+                        # Add newly discovered links to the queue
+                        for link in links:
+                            if link not in self.visited_urls and link not in self.to_visit:
+                                self.to_visit.append(link)
+                    except Exception as e:
+                        logger.error(f"Error extracting links from {normalized_url}: {e}")
+        
+        logger.info("Crawl completed")
+
+    def print_summary(self) -> None:
+        """Print a summary of the crawl results.
+        
+        This groups URLs by their HTTP status code and provides counts for each,
+        making it easy to identify how many broken links were found.
+        """
+        logger.info("=" * 60)
+        logger.info("CRAWL SUMMARY")
+        logger.info("=" * 60)
+        
+        # Group results by status code for easier analysis
+        status_groups: Dict[int, List[str]] = {}
+        for url, status_code in self.results.items():
+            if status_code not in status_groups:
+                status_groups[status_code] = []
+            status_groups[status_code].append(url)
+        
+        logger.info(f"Total URLs checked: {len(self.results)}")
+        logger.info("")
+        
+        # Sort by status code for consistent output
+        for status_code in sorted(status_groups.keys()):
+            urls = status_groups[status_code]
+            logger.info(f"Status {status_code}: {len(urls)} URLs")
+            
+            # Show individual URLs for error statuses (non-2xx, non-3xx)
+            # This helps quickly identify which links are broken
+            if status_code >= 400:
+                for url in urls:
+                    logger.info(f"  - {url}")
+        
+        logger.info("=" * 60)
+
+
+@click.command()
+@click.option('--url', required=True, help='Starting URL to check')
+@click.option('--ignore-regex', multiple=True, help='Regex patterns to ignore URLs (can be specified multiple times)')
+def main(url: str, ignore_regex: tuple) -> None:
+    """Check a website for broken links.
+    
+    This tool crawls a website starting from the given URL and checks all internal
+    links for broken links. It only follows links within the same domain.
+    
+    Parameters
+    ----------
+    url : str
+        The starting URL to begin crawling from.
+    ignore_regex : tuple
+        Tuple of regex pattern strings for URLs to ignore during crawling.
+    """
+    # Convert tuple to list for easier handling
+    ignore_patterns = list(ignore_regex)
+    
+    checker = WebsiteLinkChecker(start_url=url, ignore_regexes=ignore_patterns)
+    checker.run()
+    checker.print_summary()
+
+
+if __name__ == '__main__':
+    main()
