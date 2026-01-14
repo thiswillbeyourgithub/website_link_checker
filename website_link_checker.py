@@ -74,10 +74,16 @@ class WebsiteLinkChecker:
         Maps URLs to their HTTP status codes for final reporting.
     url_parents : Dict[str, List[str]]
         Maps URLs to the list of pages where they were found, for better error reporting.
+    user_agent : str
+        The User-Agent string to send with HTTP requests.
     """
 
     def __init__(
-        self, start_url: str, ignore_regexes: List[str], allow_external: bool = False
+        self,
+        start_url: str,
+        ignore_regexes: List[str],
+        allow_external: bool = False,
+        user_agent: str = "Mozilla/5.0 (X11; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0",
     ) -> None:
         """Initialize the link checker.
 
@@ -89,10 +95,13 @@ class WebsiteLinkChecker:
             List of regex pattern strings for URLs to ignore.
         allow_external : bool, optional
             If True, also check external links (but don't crawl them), by default False.
+        user_agent : str, optional
+            The User-Agent string to send with HTTP requests, by default a modern Firefox user agent.
         """
         self.start_url: str = start_url
         self.start_domain: str = self._extract_domain(url=start_url)
         self.allow_external: bool = allow_external
+        self.user_agent: str = user_agent
         # Compile regex patterns once at initialization for performance
         self.ignore_patterns: List[re.Pattern] = [
             re.compile(pattern) for pattern in ignore_regexes
@@ -246,7 +255,9 @@ class WebsiteLinkChecker:
 
         try:
             # Set timeout to avoid hanging on slow/unresponsive servers
-            response = requests.get(url=url, timeout=10)
+            # Use custom user agent to identify the crawler
+            headers = {"User-Agent": self.user_agent}
+            response = requests.get(url=url, timeout=10, headers=headers)
             status_code = response.status_code
 
             if status_code == 200:
@@ -356,7 +367,10 @@ class WebsiteLinkChecker:
                 # This avoids unbounded crawling while still detecting stale external links
                 if status_code == 200 and not is_external:
                     try:
-                        response = requests.get(url=normalized_url, timeout=10)
+                        headers = {"User-Agent": self.user_agent}
+                        response = requests.get(
+                            url=normalized_url, timeout=10, headers=headers
+                        )
                         links = self._extract_links(
                             url=normalized_url, html=response.text
                         )
@@ -432,7 +446,12 @@ class WebsiteLinkChecker:
     is_flag=True,
     help="Also check external links (but don't crawl them)",
 )
-def main(url: str, ignore_regex: tuple, allow_external: bool) -> None:
+@click.option(
+    "--user-agent",
+    default="Mozilla/5.0 (X11; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0",
+    help="User-Agent string to send with requests",
+)
+def main(url: str, ignore_regex: tuple, allow_external: bool, user_agent: str) -> None:
     """Check a website for broken links.
 
     This tool crawls a website starting from the given URL and checks all internal
@@ -446,12 +465,17 @@ def main(url: str, ignore_regex: tuple, allow_external: bool) -> None:
         Tuple of regex pattern strings for URLs to ignore during crawling.
     allow_external : bool
         If True, also check external links (but don't crawl them).
+    user_agent : str
+        The User-Agent string to send with HTTP requests.
     """
     # Convert tuple to list for easier handling
     ignore_patterns = list(ignore_regex)
 
     checker = WebsiteLinkChecker(
-        start_url=url, ignore_regexes=ignore_patterns, allow_external=allow_external
+        start_url=url,
+        ignore_regexes=ignore_patterns,
+        allow_external=allow_external,
+        user_agent=user_agent,
     )
     checker.run()
     checker.print_summary()
