@@ -20,6 +20,7 @@ This script was created with assistance from aider.chat (https://github.com/Aide
 import re
 import sys
 import time
+from collections import defaultdict
 from typing import Dict, List, Optional, Set
 from urllib.parse import urljoin, urlparse
 
@@ -100,8 +101,10 @@ class WebsiteLinkChecker:
         # This allows crawling multiple domains in parallel while respecting per-domain limits
         self.last_request_time: Dict[str, float] = {}
         self.results: Dict[str, int] = {}
-        # Track which page each URL was found on for better error reporting
-        self.url_parents: Dict[str, str] = {start_url: "Starting URL"}
+        # Track all pages where each URL was found for better error reporting
+        # Using defaultdict to automatically initialize empty lists for new URLs
+        self.url_parents: Dict[str, List[str]] = defaultdict(list)
+        self.url_parents[start_url].append("Starting URL")
 
         logger.info(f"Initialized link checker for domain: {self.start_domain}")
         if allow_external:
@@ -336,7 +339,12 @@ class WebsiteLinkChecker:
             self.visited_urls.add(normalized_url)
 
             # Fetch the URL and record its status code
-            parent_url = self.url_parents.get(normalized_url, "Unknown")
+            # For logging, show the first parent where we found this URL
+            parent_url = (
+                self.url_parents[normalized_url][0]
+                if normalized_url in self.url_parents
+                else "Unknown"
+            )
             status_code = self._fetch_url(url=normalized_url, parent_url=parent_url)
             if status_code is not None:
                 self.results[normalized_url] = status_code
@@ -353,13 +361,15 @@ class WebsiteLinkChecker:
 
                         # Add newly discovered links to the queue
                         for link in links:
+                            # Track all pages where this URL appears
+                            if normalized_url not in self.url_parents[link]:
+                                self.url_parents[link].append(normalized_url)
+                            
                             if (
                                 link not in self.visited_urls
                                 and link not in self.to_visit
                             ):
                                 self.to_visit.append(link)
-                                # Track where this URL was found for error reporting
-                                self.url_parents[link] = normalized_url
                     except Exception as e:
                         logger.error(
                             f"Error extracting links from {normalized_url}: {e}"
@@ -394,9 +404,16 @@ class WebsiteLinkChecker:
 
             # Show individual URLs for error statuses (non-2xx, non-3xx)
             # This helps quickly identify which links are broken
+            # and all the pages where they appear
             if status_code >= 400:
                 for url in urls:
                     logger.info(f"  - {url}")
+                    # Show all pages where this broken link was found
+                    if url in self.url_parents:
+                        parents = self.url_parents[url]
+                        logger.info(f"    Found on {len(parents)} page(s):")
+                        for parent in parents:
+                            logger.info(f"      * {parent}")
 
         logger.info("=" * 60)
 
