@@ -446,6 +446,7 @@ class WebsiteLinkChecker:
         # Sort by status code for consistent output
         for status_code in sorted(status_groups.keys()):
             urls = status_groups[status_code]
+            print()
             logger.info(f"Status {status_code}: {len(urls)} URLs")
 
             # Show individual URLs for error statuses (non-2xx, non-3xx)
