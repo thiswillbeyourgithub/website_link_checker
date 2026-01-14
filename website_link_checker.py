@@ -260,6 +260,15 @@ class WebsiteLinkChecker:
             response = requests.get(url=url, timeout=10, headers=headers)
             status_code = response.status_code
 
+            # Handle 403 Forbidden with retry after delay
+            # Some servers return 403 for rate limiting or bot detection
+            if status_code == 403:
+                logger.warning(f"✗ [403] {url} - Waiting 30s before retry...")
+                time.sleep(30)
+                logger.info(f"Retrying {url}")
+                response = requests.get(url=url, timeout=10, headers=headers)
+                status_code = response.status_code
+
             if status_code == 200:
                 logger.info(f"✓ [{status_code}] {url}")
                 return status_code
