@@ -400,6 +400,27 @@ class WebsiteLinkChecker:
                             f"Error extracting links from {normalized_url}: {e}"
                         )
 
+        # Retry failed URLs one last time before generating the report
+        # This gives temporarily failing URLs another chance to succeed
+        failed_urls = [
+            url for url, status in self.results.items()
+            if status is None or status >= 400
+        ]
+        
+        if failed_urls:
+            logger.info(f"Retrying {len(failed_urls)} failed URLs one last time...")
+            for url in failed_urls:
+                parent_url = (
+                    self.url_parents[url][0]
+                    if url in self.url_parents
+                    else "Unknown"
+                )
+                logger.info(f"Retry attempt: {url}")
+                status_code = self._fetch_url(url=url, parent_url=parent_url)
+                if status_code is not None:
+                    self.results[url] = status_code
+            logger.info("Retry pass completed")
+
         logger.info("Crawl completed")
 
     def print_summary(self) -> None:
