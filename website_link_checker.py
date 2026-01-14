@@ -366,7 +366,7 @@ class WebsiteLinkChecker:
                             # Track all pages where this URL appears
                             if normalized_url not in self.url_parents[link]:
                                 self.url_parents[link].append(normalized_url)
-                            
+
                             if (
                                 link not in self.visited_urls
                                 and link not in self.to_visit
