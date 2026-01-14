@@ -93,6 +93,8 @@ class WebsiteLinkChecker:
         # This allows crawling multiple domains in parallel while respecting per-domain limits
         self.last_request_time: Dict[str, float] = {}
         self.results: Dict[str, int] = {}
+        # Track which page each URL was found on for better error reporting
+        self.url_parents: Dict[str, str] = {start_url: "Starting URL"}
 
         logger.info(f"Initialized link checker for domain: {self.start_domain}")
         if ignore_regexes:
@@ -207,7 +209,7 @@ class WebsiteLinkChecker:
         # Update last request time for this domain
         self.last_request_time[domain] = time.time()
 
-    def _fetch_url(self, url: str) -> Optional[int]:
+    def _fetch_url(self, url: str, parent_url: str) -> Optional[int]:
         """Fetch a URL and return its HTTP status code.
 
         This method handles the actual HTTP request with proper error handling,
@@ -217,6 +219,8 @@ class WebsiteLinkChecker:
         ----------
         url : str
             The URL to fetch.
+        parent_url : str
+            The URL of the page where this link was found, used for error reporting.
 
         Returns
         -------
@@ -235,7 +239,7 @@ class WebsiteLinkChecker:
                 logger.info(f"✓ [{status_code}] {url}")
                 return status_code
             else:
-                logger.warning(f"✗ [{status_code}] {url}")
+                logger.info(f"✗ [{status_code}] {url} (found on {parent_url})")
                 return status_code
 
         except requests.exceptions.ConnectionError as e:
@@ -320,7 +324,8 @@ class WebsiteLinkChecker:
             self.visited_urls.add(normalized_url)
 
             # Fetch the URL and record its status code
-            status_code = self._fetch_url(url=normalized_url)
+            parent_url = self.url_parents.get(normalized_url, "Unknown")
+            status_code = self._fetch_url(url=normalized_url, parent_url=parent_url)
             if status_code is not None:
                 self.results[normalized_url] = status_code
 
@@ -340,6 +345,8 @@ class WebsiteLinkChecker:
                                 and link not in self.to_visit
                             ):
                                 self.to_visit.append(link)
+                                # Track where this URL was found for error reporting
+                                self.url_parents[link] = normalized_url
                     except Exception as e:
                         logger.error(
                             f"Error extracting links from {normalized_url}: {e}"
