@@ -59,6 +59,8 @@ class WebsiteLinkChecker:
         The initial URL to begin crawling from.
     start_domain : str
         The domain extracted from start_url; used to limit crawling to same domain.
+    allow_external : bool
+        If True, also check external links (but don't crawl them).
     ignore_patterns : List[re.Pattern]
         Compiled regex patterns for URLs to ignore during crawling.
     visited_urls : Set[str]
@@ -71,7 +73,9 @@ class WebsiteLinkChecker:
         Maps URLs to their HTTP status codes for final reporting.
     """
 
-    def __init__(self, start_url: str, ignore_regexes: List[str]) -> None:
+    def __init__(
+        self, start_url: str, ignore_regexes: List[str], allow_external: bool = False
+    ) -> None:
         """Initialize the link checker.
 
         Parameters
@@ -80,9 +84,12 @@ class WebsiteLinkChecker:
             The URL to start crawling from.
         ignore_regexes : List[str]
             List of regex pattern strings for URLs to ignore.
+        allow_external : bool, optional
+            If True, also check external links (but don't crawl them), by default False.
         """
         self.start_url: str = start_url
         self.start_domain: str = self._extract_domain(url=start_url)
+        self.allow_external: bool = allow_external
         # Compile regex patterns once at initialization for performance
         self.ignore_patterns: List[re.Pattern] = [
             re.compile(pattern) for pattern in ignore_regexes
@@ -97,6 +104,8 @@ class WebsiteLinkChecker:
         self.url_parents: Dict[str, str] = {start_url: "Starting URL"}
 
         logger.info(f"Initialized link checker for domain: {self.start_domain}")
+        if allow_external:
+            logger.info("External link checking enabled")
         if ignore_regexes:
             logger.info(f"Ignoring URLs matching patterns: {ignore_regexes}")
 
@@ -305,8 +314,11 @@ class WebsiteLinkChecker:
             if self._should_ignore(url=url):
                 continue
 
-            # Skip if URL is not on the same domain to limit crawl scope
-            if not self._is_same_domain(url=url):
+            # Determine if this is an external URL
+            is_external = not self._is_same_domain(url=url)
+
+            # If external and we're not allowing external checks, skip it
+            if is_external and not self.allow_external:
                 logger.debug(f"Skipping external URL: {url}")
                 continue
 
@@ -329,9 +341,10 @@ class WebsiteLinkChecker:
             if status_code is not None:
                 self.results[normalized_url] = status_code
 
-                # Only extract links from successful responses
-                # This avoids trying to parse error pages which may not have valid HTML
-                if status_code == 200:
+                # Only extract links from successful responses on same-domain pages
+                # For external links, we just check their status but don't crawl them
+                # This avoids unbounded crawling while still detecting stale external links
+                if status_code == 200 and not is_external:
                     try:
                         response = requests.get(url=normalized_url, timeout=10)
                         links = self._extract_links(
@@ -395,7 +408,12 @@ class WebsiteLinkChecker:
     multiple=True,
     help="Regex patterns to ignore URLs (can be specified multiple times)",
 )
-def main(url: str, ignore_regex: tuple) -> None:
+@click.option(
+    "--allow-external",
+    is_flag=True,
+    help="Also check external links (but don't crawl them)",
+)
+def main(url: str, ignore_regex: tuple, allow_external: bool) -> None:
     """Check a website for broken links.
 
     This tool crawls a website starting from the given URL and checks all internal
@@ -407,11 +425,15 @@ def main(url: str, ignore_regex: tuple) -> None:
         The starting URL to begin crawling from.
     ignore_regex : tuple
         Tuple of regex pattern strings for URLs to ignore during crawling.
+    allow_external : bool
+        If True, also check external links (but don't crawl them).
     """
     # Convert tuple to list for easier handling
     ignore_patterns = list(ignore_regex)
 
-    checker = WebsiteLinkChecker(start_url=url, ignore_regexes=ignore_patterns)
+    checker = WebsiteLinkChecker(
+        start_url=url, ignore_regexes=ignore_patterns, allow_external=allow_external
+    )
     checker.run()
     checker.print_summary()
 
