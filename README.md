@@ -2,7 +2,7 @@
 
 A Python CLI tool that crawls websites and checks for broken links. It respects same-domain constraints, implements rate limiting to be respectful to servers, and provides detailed reporting of link status.
 
-This project was created with assistance from [aider.chat](https://github.com/Aider-AI/aider/).
+This project was created to test [olicorne.org](https://olicorne.org) with assistance from [aider.chat](https://github.com/Aider-AI/aider/).
 
 ## Features
 
