@@ -72,6 +72,8 @@ class WebsiteLinkChecker:
         Maps domain names to timestamps of last request for rate limiting.
     results : Dict[str, int]
         Maps URLs to their HTTP status codes for final reporting.
+    url_parents : Dict[str, List[str]]
+        Maps URLs to the list of pages where they were found, for better error reporting.
     """
 
     def __init__(
