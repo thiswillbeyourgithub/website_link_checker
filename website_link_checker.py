@@ -29,6 +29,19 @@ import requests
 from bs4 import BeautifulSoup
 from loguru import logger
 
+# Sentinel status codes for non-HTTP failures, stored in results dict
+# so they appear in the final summary report alongside HTTP errors.
+TIMEOUT_STATUS: int = -1
+CONNECTION_ERROR_STATUS: int = -2
+REQUEST_ERROR_STATUS: int = -3
+
+# Human-readable labels for sentinel status codes used in the summary
+STATUS_LABELS: dict = {
+    TIMEOUT_STATUS: "Timeout",
+    CONNECTION_ERROR_STATUS: "Connection Error",
+    REQUEST_ERROR_STATUS: "Request Error",
+}
+
 # Configure loguru to provide both console and file logging
 # Remove default handler to configure our own
 logger.remove()
@@ -232,11 +245,13 @@ class WebsiteLinkChecker:
         # Update last request time for this domain
         self.last_request_time[domain] = time.time()
 
-    def _fetch_url(self, url: str, parent_url: str) -> Optional[int]:
-        """Fetch a URL and return its HTTP status code.
+    def _fetch_url(self, url: str, parent_url: str) -> int:
+        """Fetch a URL and return its HTTP status code or a sentinel error code.
 
         This method handles the actual HTTP request with proper error handling,
-        timeout, and rate limiting. It returns None if the request fails.
+        timeout, and rate limiting. It returns sentinel negative integers
+        (TIMEOUT_STATUS, CONNECTION_ERROR_STATUS, REQUEST_ERROR_STATUS) on failure
+        so errors are always recorded in results and appear in the final report.
 
         Parameters
         ----------
@@ -247,8 +262,8 @@ class WebsiteLinkChecker:
 
         Returns
         -------
-        Optional[int]
-            The HTTP status code if successful, None if the request failed.
+        int
+            The HTTP status code if successful, or a sentinel negative code on failure.
         """
         domain = self._extract_domain(url=url)
         self._wait_for_rate_limit(domain=domain)
@@ -277,15 +292,15 @@ class WebsiteLinkChecker:
                 logger.info(f"✗ [{status_code}] {url} (found on {parent_url})")
                 return status_code
 
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"✗ [Connection Error] {url}: {e}")
-            return None
         except requests.exceptions.Timeout as e:
             logger.error(f"✗ [Timeout] {url}: {e}")
-            return None
+            return TIMEOUT_STATUS
+        except requests.exceptions.ConnectionError as e:
+            logger.error(f"✗ [Connection Error] {url}: {e}")
+            return CONNECTION_ERROR_STATUS
         except requests.exceptions.RequestException as e:
             logger.error(f"✗ [Request Error] {url}: {e}")
-            return None
+            return REQUEST_ERROR_STATUS
 
     def _extract_links(self, url: str, html: str) -> List[str]:
         """Extract all links from HTML content.
@@ -369,9 +384,11 @@ class WebsiteLinkChecker:
                 else "Unknown"
             )
             status_code = self._fetch_url(url=normalized_url, parent_url=parent_url)
-            if status_code is not None:
-                self.results[normalized_url] = status_code
+            # Always store the result, including sentinel error codes, so failures
+            # appear in the final summary report.
+            self.results[normalized_url] = status_code
 
+            if True:
                 # Only extract links from successful responses on same-domain pages
                 # For external links, we just check their status but don't crawl them
                 # This avoids unbounded crawling while still detecting stale external links
@@ -401,12 +418,13 @@ class WebsiteLinkChecker:
                             f"Error extracting links from {normalized_url}: {e}"
                         )
 
-        # Retry failed URLs one last time before generating the report
-        # This gives temporarily failing URLs another chance to succeed
+        # Retry failed URLs one last time before generating the report.
+        # This includes HTTP errors (>=400) and sentinel negative codes for
+        # network-level failures (timeout, connection error, etc.).
         failed_urls = [
             url
             for url, status in self.results.items()
-            if status is None or status >= 400
+            if status < 0 or status >= 400
         ]
 
         if failed_urls:
@@ -443,16 +461,17 @@ class WebsiteLinkChecker:
         logger.info(f"Total URLs checked: {len(self.results)}")
         logger.info("")
 
-        # Sort by status code for consistent output
+        # Sort by status code for consistent output; negative sentinels sort first
         for status_code in sorted(status_groups.keys()):
             urls = status_groups[status_code]
             print()
-            logger.info(f"Status {status_code}: {len(urls)} URLs")
+            # Use human-readable label for sentinel codes, numeric code otherwise
+            label = STATUS_LABELS.get(status_code, str(status_code))
+            logger.info(f"Status {label}: {len(urls)} URLs")
 
-            # Show individual URLs for error statuses (non-2xx, non-3xx)
-            # This helps quickly identify which links are broken
-            # and all the pages where they appear
-            if status_code >= 400:
+            # Show individual URLs for error statuses: HTTP errors (>=400) and
+            # sentinel negative codes representing network-level failures
+            if status_code >= 400 or status_code < 0:
                 for url in urls:
                     logger.info(f"  - {url}")
                     # Show all pages where this broken link was found
