@@ -422,9 +422,7 @@ class WebsiteLinkChecker:
         # This includes HTTP errors (>=400) and sentinel negative codes for
         # network-level failures (timeout, connection error, etc.).
         failed_urls = [
-            url
-            for url, status in self.results.items()
-            if status < 0 or status >= 400
+            url for url, status in self.results.items() if status < 0 or status >= 400
         ]
 
         if failed_urls:
