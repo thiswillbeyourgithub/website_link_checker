@@ -418,9 +418,7 @@ class WebsiteLinkChecker:
             # avoiding unbounded crawling while still detecting stale external links.
             if status_code == 200 and not is_external and html_content:
                 try:
-                    links = self._extract_links(
-                        url=normalized_url, html=html_content
-                    )
+                    links = self._extract_links(url=normalized_url, html=html_content)
 
                     # Add newly discovered links to the queue
                     for link in links:
@@ -428,15 +426,10 @@ class WebsiteLinkChecker:
                         if normalized_url not in self.url_parents[link]:
                             self.url_parents[link].append(normalized_url)
 
-                        if (
-                            link not in self.visited_urls
-                            and link not in self.to_visit
-                        ):
+                        if link not in self.visited_urls and link not in self.to_visit:
                             self.to_visit.append(link)
                 except Exception as e:
-                    logger.error(
-                        f"Error extracting links from {normalized_url}: {e}"
-                    )
+                    logger.error(f"Error extracting links from {normalized_url}: {e}")
 
         # Retry failed URLs one last time before generating the report.
         # This includes HTTP errors (>=400) and sentinel negative codes for
