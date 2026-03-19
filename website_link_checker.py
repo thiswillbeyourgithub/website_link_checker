@@ -35,11 +35,29 @@ TIMEOUT_STATUS: int = -1
 CONNECTION_ERROR_STATUS: int = -2
 REQUEST_ERROR_STATUS: int = -3
 
-# Human-readable labels for sentinel status codes used in the summary
+# Human-readable labels for status codes used in the summary.
+# Covers sentinel negative codes for network-level failures and common HTTP codes.
 STATUS_LABELS: dict = {
     TIMEOUT_STATUS: "Timeout",
     CONNECTION_ERROR_STATUS: "Connection Error",
     REQUEST_ERROR_STATUS: "Request Error",
+    200: "OK",
+    201: "Created",
+    204: "No Content",
+    301: "Moved Permanently",
+    302: "Found (Redirect)",
+    304: "Not Modified",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    410: "Gone",
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+    504: "Gateway Timeout",
 }
 
 # Configure loguru to provide both console and file logging
@@ -245,13 +263,13 @@ class WebsiteLinkChecker:
         # Update last request time for this domain
         self.last_request_time[domain] = time.time()
 
-    def _fetch_url(self, url: str, parent_url: str) -> int:
-        """Fetch a URL and return its HTTP status code or a sentinel error code.
+    def _fetch_url(self, url: str, parent_url: str) -> tuple[int, Optional[str]]:
+        """Fetch a URL and return its HTTP status code and body content.
 
         This method handles the actual HTTP request with proper error handling,
         timeout, and rate limiting. It returns sentinel negative integers
-        (TIMEOUT_STATUS, CONNECTION_ERROR_STATUS, REQUEST_ERROR_STATUS) on failure
-        so errors are always recorded in results and appear in the final report.
+        (TIMEOUT_STATUS, CONNECTION_ERROR_STATUS, REQUEST_ERROR_STATUS) paired with
+        None content on failure, so all errors are recorded and appear in the final report.
 
         Parameters
         ----------
@@ -262,8 +280,10 @@ class WebsiteLinkChecker:
 
         Returns
         -------
-        int
-            The HTTP status code if successful, or a sentinel negative code on failure.
+        tuple[int, Optional[str]]
+            A tuple of (status_code, html_content). status_code is the HTTP status
+            or a sentinel negative code on failure. html_content is the response body
+            text on success, or None on failure.
         """
         domain = self._extract_domain(url=url)
         self._wait_for_rate_limit(domain=domain)
@@ -287,20 +307,22 @@ class WebsiteLinkChecker:
 
             if status_code == 200:
                 logger.info(f"✓ [{status_code}] {url}")
-                return status_code
             else:
-                logger.info(f"✗ [{status_code}] {url} (found on {parent_url})")
-                return status_code
+                label = STATUS_LABELS.get(status_code, str(status_code))
+                logger.info(f"✗ [{label}] {url} (found on {parent_url})")
+            # Return both status and body so callers can extract links without
+            # a second HTTP request.
+            return status_code, response.text
 
         except requests.exceptions.Timeout as e:
             logger.error(f"✗ [Timeout] {url}: {e}")
-            return TIMEOUT_STATUS
+            return TIMEOUT_STATUS, None
         except requests.exceptions.ConnectionError as e:
             logger.error(f"✗ [Connection Error] {url}: {e}")
-            return CONNECTION_ERROR_STATUS
+            return CONNECTION_ERROR_STATUS, None
         except requests.exceptions.RequestException as e:
             logger.error(f"✗ [Request Error] {url}: {e}")
-            return REQUEST_ERROR_STATUS
+            return REQUEST_ERROR_STATUS, None
 
     def _extract_links(self, url: str, html: str) -> List[str]:
         """Extract all links from HTML content.
@@ -376,47 +398,45 @@ class WebsiteLinkChecker:
             # Mark as visited before fetching to handle concurrent/parallel scenarios
             self.visited_urls.add(normalized_url)
 
-            # Fetch the URL and record its status code
-            # For logging, show the first parent where we found this URL
+            # Fetch the URL and record its status code.
+            # _fetch_url returns (status_code, html_content) so we reuse the
+            # already-fetched body for link extraction, avoiding a second HTTP request.
             parent_url = (
                 self.url_parents[normalized_url][0]
                 if normalized_url in self.url_parents
                 else "Unknown"
             )
-            status_code = self._fetch_url(url=normalized_url, parent_url=parent_url)
+            status_code, html_content = self._fetch_url(
+                url=normalized_url, parent_url=parent_url
+            )
             # Always store the result, including sentinel error codes, so failures
             # appear in the final summary report.
             self.results[normalized_url] = status_code
 
-            if True:
-                # Only extract links from successful responses on same-domain pages
-                # For external links, we just check their status but don't crawl them
-                # This avoids unbounded crawling while still detecting stale external links
-                if status_code == 200 and not is_external:
-                    try:
-                        headers = {"User-Agent": self.user_agent}
-                        response = requests.get(
-                            url=normalized_url, timeout=10, headers=headers
-                        )
-                        links = self._extract_links(
-                            url=normalized_url, html=response.text
-                        )
+            # Only extract links from successful responses on same-domain pages.
+            # For external links we just check their status but don't crawl them,
+            # avoiding unbounded crawling while still detecting stale external links.
+            if status_code == 200 and not is_external and html_content:
+                try:
+                    links = self._extract_links(
+                        url=normalized_url, html=html_content
+                    )
 
-                        # Add newly discovered links to the queue
-                        for link in links:
-                            # Track all pages where this URL appears
-                            if normalized_url not in self.url_parents[link]:
-                                self.url_parents[link].append(normalized_url)
+                    # Add newly discovered links to the queue
+                    for link in links:
+                        # Track all pages where this URL appears
+                        if normalized_url not in self.url_parents[link]:
+                            self.url_parents[link].append(normalized_url)
 
-                            if (
-                                link not in self.visited_urls
-                                and link not in self.to_visit
-                            ):
-                                self.to_visit.append(link)
-                    except Exception as e:
-                        logger.error(
-                            f"Error extracting links from {normalized_url}: {e}"
-                        )
+                        if (
+                            link not in self.visited_urls
+                            and link not in self.to_visit
+                        ):
+                            self.to_visit.append(link)
+                except Exception as e:
+                    logger.error(
+                        f"Error extracting links from {normalized_url}: {e}"
+                    )
 
         # Retry failed URLs one last time before generating the report.
         # This includes HTTP errors (>=400) and sentinel negative codes for
@@ -467,9 +487,10 @@ class WebsiteLinkChecker:
             label = STATUS_LABELS.get(status_code, str(status_code))
             logger.info(f"Status {label}: {len(urls)} URLs")
 
-            # Show individual URLs for error statuses: HTTP errors (>=400) and
-            # sentinel negative codes representing network-level failures
-            if status_code >= 400 or status_code < 0:
+            # Show individual URLs for all non-200 statuses: redirects (3xx),
+            # client/server errors (4xx/5xx), and sentinel negative codes for
+            # network-level failures (timeout, connection error, etc.).
+            if status_code != 200:
                 for url in urls:
                     logger.info(f"  - {url}")
                     # Show all pages where this broken link was found
