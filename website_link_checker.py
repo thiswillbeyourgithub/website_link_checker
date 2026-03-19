@@ -452,9 +452,9 @@ class WebsiteLinkChecker:
                     self.url_parents[url][0] if url in self.url_parents else "Unknown"
                 )
                 logger.info(f"Retry attempt: {url}")
-                status_code = self._fetch_url(url=url, parent_url=parent_url)
-                if status_code is not None:
-                    self.results[url] = status_code
+                status_code, _ = self._fetch_url(url=url, parent_url=parent_url)
+                # Update the result with the retried status code
+                self.results[url] = status_code
             logger.info("Retry pass completed")
 
         logger.info("Crawl completed")
